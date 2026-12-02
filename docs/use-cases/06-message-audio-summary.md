@@ -43,8 +43,9 @@ triggerType·라벨 정보·deliveryMode·routingRef는 Orchestrator가 관리�
 
 ```text
 쪽지 수신
-→ Message owner: 라벨 필터 및 AI 음성·Auto Play 조건 평가
-→ Client Ingress → AI Orchestrator: 실행 요청
+→ Message owner: 라벨 필터 및 AI 음성·Auto Play 조건 평가, 실행 후보 구성
+→ 원본·수신 정보 저장 및 commit 완료 후 AI 호출 큐에 적재
+→ Client Ingress의 AI 작업 스레드 → AI Orchestrator: 실행 요청
 → Orchestrator: 정책·권한 검증, Context·음성 사양 확정
 → 원본별 음성 요약 조회
    ├─ 유효한 결과: 재사용
@@ -58,6 +59,15 @@ triggerType·라벨 정보·deliveryMode·routingRef는 Orchestrator가 관리�
 ```
 
 향후 사용자 직접 요청도 같은 조회·생성 흐름을 사용하며, 결과는 Push 대신 요청 session의 현재 connection으로 전달한다.
+
+### Client Ingress Trigger Dispatch
+
+초기 구현은 별도 후보 Map 대신 쪽지 처리 객체에 불변 AI 실행 후보를 연결해 기존 DB 작업 큐까지 전달한다. DB 저장 전에 요청하면 Orchestrator의 원본·수신 권한 조회가 저장보다 먼저 실행될 수 있으므로 다음 순서를 따른다.
+
+- 공통 라벨 매칭 단계에서 수신자별 요청 식별자·라벨 설정·음성 옵션 snapshot을 구성한다. DB 큐 등록 전에 구성을 완료하고 기존 Client 패킷·JSON에는 포함하지 않는다.
+- 일반 TCP·WebSocket·예약 발송 모두 원본과 수신 정보가 저장되고, 트랜잭션 사용 시 commit까지 완료되어 Message Query Port에서 조회 가능한 시점에 AI 호출 큐로 전달한다. 예약 등록 시에는 요청하지 않는다.
+- DB 완료 처리는 큐 적재까지만 수행하고, Orchestrator HTTP 호출은 별도 AI 작업 스레드에서 수행한다. 다중 DB 저장 시에는 조회 기준 저장소와 적재 주체를 정해 중복 적재를 제어한다.
+- 별도 후보 Map의 TTL 정리 스케줄러는 두지 않는다. AI 큐 적재 실패·요청 만료를 구분해 기록하고 재시도 시 같은 식별자와 snapshot을 유지한다. 인메모리 전달은 재시작 복구를 보장하지 않으며, 보장이 필요하면 영속 전송 대기/outbox를 별도 설계한다.
 
 ## Responsibility
 
