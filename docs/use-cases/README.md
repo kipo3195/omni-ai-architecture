@@ -19,16 +19,13 @@ Component Documentation
 ---
 
 ## Implementation Sequence
-
 문서 번호는 구현 순서를 나타낸다. 뒤 단계는 앞 단계에서 검증한 계약과 실행 구조를 재사용한다.
 
 | 순서 | Use Case | 핵심 확장 |
 | --- | --- | --- |
-| 01 | [Conversation Start](01-conversation-start.md) | 최초 Server-driven E2E |
-| 02 | [Returned Message Topics](02-returned-message-topics.md) | Presence owner가 확정한 복귀 Event와 Cross-domain AI 실행 정책 |
-| 03 | [Scheduled Weekly Report](03-scheduled-weekly-report.md) | Client LLM, Schedule, deferred execution |
-| 04 | [Server Schedule Intent](04-server-schedule-intent.md) | Server LLM 기반 intent parsing |
-| 05 | [Tool-assisted AI](05-tool-assisted-ai.md) | Runtime Tool Calling |
+| 01 | [Conversation Start](./01-conversation-start/conversation-start.md) | 최초 Server-driven E2E |
+| 02 | [Returned Message Topics](./02-return-message-topics/returned-message-topics.md) | Presence owner가 확정한 복귀 Event와 Cross-domain AI 실행 정책 |
+| 03 | [Message Audio Summary](./03-message-audio-summary/message-audio-summary.md) | 쪽지, 채팅 내용을 요약하고, TTS를 활용하여 음성파일을 생성하여 전달 |
 
 Use Case의 우선순위와 상태는 [Roadmap](../roadmap.md)에서만 관리한다.
 

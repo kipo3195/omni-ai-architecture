@@ -52,13 +52,18 @@ triggerType·라벨 정보·deliveryMode·routingRef는 Orchestrator가 관리�
    ├─ 유효한 결과: 재사용
    ├─ 동일 사양 생성 중: 기존 실행 결과 대기
    └─ 없음: 없는 유형만 Omni AI 비동기 실행 → 요약·TTS·음색 변환 → 파일 저장
-→ callback 또는 status 조회로 생성 결과 반영
-→ 원본–음성 매핑 및 전달 결과 저장
-→ 적격 수신자별 해당 음성 결과 선택
-→ Client Ingress → Mobile Push Service → Client: MESSAGE_AUDIO_READY
+→ 청크 준비 callback 또는 status 조회로 유형별 청크·원본 매핑 저장
+→ 적격 수신자별 해당 음성 유형의 첫 재생 가능 청크 확인
+→ 전달 대기 저장 → Client Ingress → Mobile Push Service → Client: MESSAGE_AUDIO_READY
 → Client → Client Ingress → AI Orchestrator: 음성 조회·제공 권한 검증
-→ 별도 파일 제공 경로로 다운로드 → Client 재생
+→ Orchestrator → Client Ingress: HTTP/2 응답 스트리밍
+   ├─ 전체 생성 완료: 저장된 청크를 순서대로 전송 후 정상 종료
+   └─ 생성 중: 준비된 청크 전송 → 연결 유지 → 후속 청크를 순서대로 전송
+→ Client Ingress → Client: 기존 소켓으로 중계 → Client 재생
+→ 최종 callback 또는 status 조회로 생성 종료·전체 결과 반영
 ```
+
+청크 기반 점진 제공은 아래 확장 설계를 따른다. 완료 파일만 지원하는 단계에서는 해당 파일을 마지막 청크인 단일 청크로 취급할 수 있다. 생성 종료 반영은 다운로드 연결의 유지·종료와 독립적으로 수행한다.
 
 향후 사용자 직접 요청도 같은 조회·생성 흐름을 사용하며, 라벨과 무관하게 요청 시점의 사용자 음성 설정 또는 명시적으로 선택한 D/S 유형을 기준으로 처리한다. 라벨 경로에서 D만 생성했더라도 이후 S 직접 요청 시 S 결과가 없으면 그 시점에 S를 추가 생성한다. 결과는 Push 대신 요청 session의 현재 connection으로 전달하고 기존 Push 수신자에게 다시 알리지 않는다.
 
@@ -76,12 +81,12 @@ triggerType·라벨 정보·deliveryMode·routingRef는 Orchestrator가 관리�
 | Component | Responsibility |
 | --- | --- |
 | Message owner | 쪽지 저장·수신, 라벨별 실행 조건 확정, 적격 수신자·음성 유형 집계, 원본 Context·권한 제공 |
-| Client Ingress | 사용자 인증, Client용 API·내부 호출 중계, trusted routingRef 구성, Push·Client 전달 연계 |
-| AI Orchestrator | 정책·권한, 실행·전달 Lifecycle, 원본–음성 매핑·캐시, 실행 요청, callback/status 복구, 파일 제공 판단 |
-| Omni AI Server | durable 실행 접수, LLM 요약, TTS·음색 변환 연계, 파일·실행 결과 저장과 callback |
+| Client Ingress | 사용자 인증, Client용 API·내부 호출 중계, trusted routingRef 구성, Push 연계, HTTP/2 음성 스트림 수신 및 Client 소켓 중계 |
+| AI Orchestrator | 정책·권한, 실행·전달 Lifecycle, 원본–음성·청크 매핑·캐시, 실행 요청, callback/status 복구, 제공 판단 및 Ingress 대상 스트림 릴레이 |
+| Omni AI Server | durable 실행 접수, LLM 요약, TTS·음색 변환 연계, 유형별 청크·실행 결과 저장, 청크 준비 및 생성 종료 정보 제공 |
 | TTS / OpenVoice Server | 기본 음성 합성 및 발신자 음색 변환 |
 | Voice Profile Storage | 참조 음성·프로필 버전·동의 정보 관리 |
-| Audio Storage / 파일 제공 계층 | 음성 파일 저장·전송·보존·삭제. 실제 전송 방식은 별도 확정 |
+| Audio Storage / 파일 제공 계층 | 음성 파일·청크 저장·읽기·보존·삭제. Orchestrator가 내부 파일 제공 경로에서 읽어 Ingress로 릴레이 |
 | Mobile Push Service | 음성 준비 알림 발송 |
 | Mobile Client | 파일 수신, 최종 재생 판단 및 중복 재생 방지 |
 
@@ -205,6 +210,36 @@ Callback
 
 Callback과 status는 같은 결과 처리 경로를 사용한다. Orchestrator는 저장된 tenant·executionId와 대조하고, 자신의 metadata에서 원본·요청 사용자 또는 수신자별 전달 대상을 복원한다.
 
+#### Incremental Chunk Result Extension
+
+최종 SUCCEEDED 결과와 별도로, RUNNING 중에도 저장 완료된 청크를 확인할 수 있도록 계약을 확장한다.
+청크 준비 callback 또는 status 조회는 동일한 청크 반영 경로를 사용하며 기존 최종 결과 계약과 버전을 구분한다.
+계약 버전과 실제 endpoint는 구현 시 확정하고 공통 Durable Execution 계약과 정합성을 확인한다.
+
+```text
+청크 준비 정보
+  eventId                         # callback 중복 처리 식별자
+  tenantId / executionId
+  requestedVoiceType / voiceType   # 각각 D 또는 S
+  audioRef                        # 생성 시작 시 할당하는 유형별 논리 음성 식별자
+  chunkIndex                      # 0부터 시작, 동일 음성·생성 시도 내에서 고정
+  chunkRef / format / durationMs / sizeBytes
+  expiresAt
+  voiceProfileVersion             # 실제 S인 경우
+
+생성 종료 정보
+  executionId
+  status: SUCCEEDED | FAILED | CANCELLED
+  audio[]
+    audioRef
+    finalChunkCount               # 성공 시 전체 청크 수
+```
+
+청크는 필요한 TTS·음색 변환과 저장이 완료된 뒤에만 준비 완료로 통지한다.
+첫 재생 가능 상태는 0번부터 연속된 청크와 재생에 필요한 포맷 초기 정보가 준비된 경우다.
+뒤 순번만 먼저 도착한 경우에는 저장하되 첫 준비 알림이나 순서를 건너뛴 전송을 하지 않는다.
+status 조회는 마지막 확인 위치 이후의 청크를 복구할 수 있어야 하며, 전체 성공은 필요한 모든 청크의 저장·매핑 완료를 전제로 한다.
+
 ### Push Payload
 
 ```json
@@ -222,6 +257,14 @@ Callback과 status는 같은 결과 처리 경로를 사용한다. Orchestrator�
 
 Push에는 원문·요약·음성 파일을 포함하지 않는다. 수신자별 voiceType에 대응하는 audioRef를 전달하며, 같은 유형의 수신자는 같은 audioRef를 공유한다. 수신자별 stable deliveryId로 재전송과 중복 처리를 연결한다.
 
+Push는 전체 생성 완료가 아니라 **해당 수신자에게 제공할 음성 유형의 첫 재생 가능 청크가 준비된 시점**에 발송한다.
+청크 저장과 원본·음성·청크 매핑을 반영하고 수신자별 전달 대기를 영속화한 뒤 전송한다.
+D가 먼저 준비되면 D 대상에게 알리고, S 대상은 실제 제공할 S 또는 정책상 대체 D가 준비될 때 알린다.
+유효한 기존 결과를 재사용하면 이미 재생 가능하므로 전달 대기 등록 후 알릴 수 있다.
+동일 전달의 후속 청크와 전체 생성 완료는 새 MESSAGE_AUDIO_READY Push를 만들지 않으며, 재시도는 같은 deliveryId를 사용한다.
+audio_ref는 첫 청크 파일이 아닌 논리 음성 결과의 식별자이고, 알림만으로 전체 생성 완료를 의미하지 않는다.
+Client는 재생 시 조회·스트림의 현재 상태를 확인한다. Push 지연 중 만료·실패·권한 변경이 발생할 수 있다.
+
 ### Audio Download
 
 ```text
@@ -233,7 +276,44 @@ Client용 API는 Ingress가 인증 후 중계한다. Orchestrator는 audioRef의
 
 다운로드에는 요청 당시 routingRef나 Push 수신 이력이 필요하지 않다. 직접 요청에서 재사용한 audioRef도 같은 API를 사용한다. 파일 부재·만료 시 생성은 별도 요청으로 처리한다.
 
-실제 파일 전송 서버와 방식은 별도 확정한다. API 요청 경로가 파일 데이터까지 Orchestrator를 통과해야 한다는 의미는 아니다.
+#### Chunked Audio Delivery
+
+청크 기반 점진 제공에서는 Client Ingress ↔ AI Orchestrator 구간에 HTTP/2 응답 스트리밍을 사용한다.
+Orchestrator는 파일 제공 계층에서 준비된 청크를 읽어 릴레이하고, Ingress는 기존 Client 소켓으로 중계한다.
+HTTP/2 적용은 이 구간의 전송 선택이며, Client 소켓이나 저장소 연결까지 같은 프로토콜을 요구하지 않는다.
+Orchestrator는 생성·변환을 수행하지 않으며 파일 저장·보존 책임은 기존 파일 제공 계층에 둔다.
+
+```text
+인증된 음성 요청(audioRef, 재개 위치)
+→ Orchestrator: 현재 정책·원본 접근 권한·청크 유효성 검증
+→ 준비된 청크를 순번대로 전송
+   ├─ 전체 생성 완료: 남은 청크 전송 → 정상 종료 신호
+   └─ 생성 중: 새 청크 준비를 기다림 → 다음 청크 전송 반복
+→ 생성 실패·취소: 실패 종료 신호
+```
+
+전체 생성 완료와 생성 중 모두 같은 스트리밍 경로를 사용하며 완료 파일 전체를 메모리에 모으지 않는다.
+RUNNING만을 이유로 다운로드를 거절하지 않는다. 아직 재생 가능한 청크가 없으면 NOT_READY와 재조회 지침을 응답하며,
+미준비 요청의 무기한 연결 대기는 기본 동작으로 두지 않는다.
+조회 metadata는 executionStatus, availability, generationFinished, availableThroughChunkIndex,
+finalChunkCount(확정 후)를 구분해 제공한다. 파일·청크 식별자만으로 접근 권한을 인정하지 않는다.
+
+HTTP/2 DATA 프레임 경계는 음성 청크 경계가 아니다. 청크 순번·길이·포맷 초기 정보·정상 종료·오류 종료를
+표현하는 애플리케이션 framing을 정하고, Ingress와 Client가 해석할 수 있도록 한다.
+독립 MP3 파일의 단순 연결을 연속 재생 가능한 형식으로 가정하지 않는다. 구체 media type과 framing은 구현 전 확정한다.
+응답 시작 후 실패는 이미 전송한 HTTP 상태를 바꾸지 않고 스트림 오류 종료로 전달한다.
+
+새 청크 감지는 HTTP/2와 별개다. Omni AI callback을 우선 사용하고, 누락은 공용 status 폴링으로 복구한다.
+callback을 제공하지 못하는 환경에서는 공용 폴링으로 감지한다. 브로커를 필수 의존성으로 두지 않는다.
+연결마다 파일·DB 감시 전용 스레드를 만들지 않고 실행 단위로 새 청크를 확인해 활성 구독에 전달한다.
+Ingress는 HTTP 응답 도착 시 Client 소켓으로 전달하며 별도로 생성 상태를 반복 감시하지 않는다.
+다중 Orchestrator 인스턴스에서는 다른 인스턴스가 반영한 청크도 자신의 활성 구독에 대해 DB에서 확인해 누락을 복구한다.
+
+클라이언트 연결별 마지막 처리 청크 순번을 사용해 재접속 시 다음 순번부터 재개하고, 동일 청크 중복을 제거한다.
+청크 내부에서 연결이 끊기면 해당 청크부터 재요청하므로 완전한 청크 수신을 기준으로 재개 위치를 확정한다.
+느린 수신자에 대한 버퍼 상한과 역압을 적용하고, 상한 초과 시 연결을 종료하고 재개하도록 한다.
+Ingress·Orchestrator·중간 프록시의 버퍼링, 유휴 타임아웃과 전체 요청 제한 시간을 함께 정한다.
+연결 종료는 공유 생성의 취소를 뜻하지 않는다. 이후 다운로드는 재인증·권한 검증 후 이어갈 수 있다.
 
 ## Audio Mapping and Cache
 
@@ -249,8 +329,8 @@ tenantId + sourceRef + 원본 Context 버전/fingerprint + 생성 사양
 
 생성 사양에는 요약 규칙·계약 버전, 음성 유형(D/S)·프로필 버전, TTS 모델·언어·포맷을 반영한다. A는 요청 집계 값이며 별도 음성 유형이나 캐시 키가 아니다. userId·triggerType과 요청·전달 식별자는 제외하므로 같은 Context·생성 사양의 결과를 수신자 간 및 직접 요청에서도 재사용할 수 있다. 사용자별 Context나 생성 사양이 다르면 공유하지 않는다.
 
-- 유효한 READY 결과는 LLM·TTS 호출 없이 제공한다.
-- 동일 사양이 생성 중이면 기존 실행에 합류하며, 생성 시작은 원자적으로 제어한다.
+- 유효한 READY 전체 결과는 LLM·TTS 호출 없이 제공한다. 생성 중인 결과의 준비된 청크 제공은 전체 결과 캐시 적중과 구분한다.
+- 동일 사양이 생성 중이면 기존 실행에 합류하며, 생성 시작은 원자적으로 제어한다. 합류한 요청도 권한 검증 후 준비된 청크부터 제공받을 수 있다.
 - 원본 변경·파일 만료·권한 또는 음성 동의 철회가 있으면 재사용을 제한한다.
 - S 실패로 생성한 D 음성은 실제 사양으로 기록하며 S 결과로 재사용하지 않는다.
 
@@ -270,11 +350,16 @@ tenantId + sourceRef + 원본 Context 버전/fingerprint + 생성 사양
 → 요청 유형에 따라 D/S MP3 저장 및 유형별 결과 반환
 ```
 
-요약은 발신자·주요 업무·회신·후속 조치·명시된 마감·첨부 파일명을 중심으로 생성한다. 원문에 없는 내용을 만들거나 파일명으로 첨부 내용을 추론하지 않는다. 초기 재생 길이 목표는 10~20초다.
+음성 요약의 품질은 발음·음색뿐 아니라 전달 내용의 정확성과 완결성도 포함한다. LLM에는 본문과 함께 발신자 정보와 쪽지 제목 등 맥락 정보를 전달하여, 누가 무엇을 전달하고 어떤 조치를 요청하는지 이해할 수 있는 낭독문을 생성한다. TTS 수행 전에는 주요 내용의 누락·왜곡과 원문에 없는 정보의 생성 여부를 검증한다.
+
+요약은 발신자·주요 업무·회신·후속 조치·명시된 마감·첨부 파일명을 중심으로 생성한다. 향후 첨부 파일의 파일명이나 내부의 문서 내용까지 분석해 요약 맥락에 반영하도록 확장한다. 초기 재생 길이 목표는 10~20초다.
 
 음색 변환 POC는 OpenVoice V2와 한국어 Base TTS를 조합하고 약 30초 참조 음성으로 발음·음색 유사도·생성 지연을 검증한다. 사용자별 모델 학습은 포함하지 않는다. 생성 음성임을 Client에서 안내할 수 있어야 한다.
 
 ## State and Idempotency
+
+다음 상태도는 요청·전달 Lifecycle이며 생성 실행과 파일·청크 상태를 대신하지 않는다.
+DELIVERY_PENDING 진입은 필요한 유형의 첫 재생 가능 청크 확보를 기준으로 하며, 전달 완료 후에도 공유 생성은 진행 중일 수 있다.
 
 ```text
 DETECTED → PROCESSING → DELIVERY_PENDING → COMPLETED
@@ -282,11 +367,31 @@ DETECTED → PROCESSING → DELIVERY_PENDING → COMPLETED
 캐시 적중: DETECTED → DELIVERY_PENDING
 ```
 
+### Generation and Availability State
+
+| 구분 | 상태·정보 | 의미 |
+| --- | --- | --- |
+| 생성 실행 | QUEUED / RUNNING / COMPLETED / FAILED / CANCELLED | 전체 생성의 진행·종료. Omni의 SUCCEEDED를 내부 COMPLETED로 매핑 |
+| 제공 가능 여부 | NOT_READY / PARTIALLY_AVAILABLE / AVAILABLE / UNAVAILABLE | 처음부터 연속된 재생 가능 청크 또는 전체 결과의 제공 가능 여부 |
+| 개별 청크 | PENDING / CONVERTING / STORED / FAILED | 파일 처리·저장 상태. 순번·파일 참조·크기·유효기간과 함께 관리 |
+| 생성 종료 | generationFinished | 성공·실패·취소 등으로 더 이상 새 청크가 생성되지 않는지 |
+
+제공 가능 여부는 현재 저장·매핑된 연속 청크와 유효성을 기준으로 판단하고 사용자별 접근 권한은 별도로 검증한다.
+RUNNING + PARTIALLY_AVAILABLE은 정상 상태다. 생성 성공·전체 청크 확보 시 AVAILABLE이며,
+재생 가능한 청크가 없이 실패·만료·무효화되면 UNAVAILABLE이다.
+생성 실패 전 저장된 청크가 남으면 PARTIALLY_AVAILABLE일 수 있으나 완결된 음성으로 표시하지 않는다.
+생성 종료 여부만으로 정상 종료를 판단하지 않고 실행 상태와 finalChunkCount를 함께 확인한다.
+현재 생성 단계의 진행률이나 다운로드 연결의 생존 여부로 생성 완료를 판정하지 않는다.
+
+요청을 기존 실행에 연결했다는 WAITING 판정은 다운로드 금지가 아니다.
+CREATED/WAITING/REUSED는 실행 확보의 처리 결과이며 DB 생성 실행 상태와 구분한다.
+전체 결과 재사용 조건과 부분 청크 제공 조건을 분리하고, audioRef 아래의 청크 목록을 개별 관리한다.
+
 - 요청 Lifecycle과 원본·asset·실행·전달 연결을 영속화한다.
 - 라벨 자동 요청은 tenant·원본·feature·triggerType으로 중복을 방지한다. 생성은 원본·Context·유형별 생성 사양을 기준으로 중복을 방지한다.
 - 직접 요청의 재전송은 requestId로 멱등 처리한다. 새 requestId도 기존 결과·진행 중 생성을 우선 재사용한다.
 - 같은 요청 식별자의 다른 입력은 충돌로 거절한다. Omni 실행은 tenantId·executionId와 immutable request로 멱등 처리한다.
-- Callback/status는 생성 execution의 유형별 결과를 한 번 반영하고 해당 결과를 기다리는 각 요청·수신자에 조건부 반영한다. 결과·원본 매핑을 저장한 뒤 수신자별 전달을 진행한다.
+- Callback/status는 tenant·executionId·audioRef·chunkIndex로 청크를 멱등 반영하고 최종 생성 결과도 한 번 반영한다. 실행·생성 시도를 대조해 이전 시도의 지연 통지가 현재 결과를 덮어쓰지 않게 한다. 첫 재생 가능 청크와 원본 매핑을 저장한 뒤 각 요청·수신자에 전달 대기를 조건부 등록한다.
 - 전달 재시도는 수신자별로 같은 결과·deliveryId를 사용한다. 전달별 COMPLETED는 전달 접수 성공이며 단말 수신·재생 완료를 뜻하지 않는다. 자동 요청 전체는 수신자별 전달 결과를 집계하며 일부 전달 실패가 다른 수신자의 전달을 취소하지 않는다.
 
 요청 session이 종료되면 다른 session이나 Push로 자동 전환하지 않는다. 재전송·재조회 정책은 사용자 직접 요청 구현 시 확정한다.
@@ -295,7 +400,10 @@ DETECTED → PROCESSING → DELIVERY_PENDING → COMPLETED
 
 - Context·정책·권한 검증 실패 시 생성을 시작하지 않는다. 조회 장애와 정상적인 정책 거절을 구분한다.
 - LLM 검증 또는 기본 TTS 실패는 실행 실패로 처리한다. 발신자 음색 변환 실패는 정책에 따라 기본 음성을 사용한다.
-- 파일과 원본 매핑을 저장하기 전에는 정상 결과로 제공하지 않는다.
+- 제공할 각 청크와 원본 매핑을 저장하기 전에는 해당 청크를 제공하지 않는다. 전체 생성 완료까지 기다릴 필요는 없다.
+- 청크 callback 유실·중복·순서 역전은 status 조회와 청크 순번으로 복구한다. 저장된 청크와 전달 대기를 기준으로 Push 누락도 재처리한다.
+- 부분 제공 후 생성 실패 시 이미 저장된 유효 청크는 권한 검증 후 제공할 수 있으나 실패 종료를 명시하고 전체 완료로 취급하지 않는다. 재생·UI 처리는 Client가 판단한다.
+- 스트림 단절은 생성 실패가 아니다. 재연결 시 마지막 완전 수신 청크 이후부터 제공하며 느린 연결이 공유 생성과 다른 수신자를 막지 않게 한다.
 - Callback 유실은 동일 executionId의 status로 복구한다. 불확실한 timeout·404나 캐시 저장소 장애를 새 생성의 근거로 사용하지 않는다.
 - Push·session 전달 실패는 저장된 결과만 재전송한다.
 
@@ -310,13 +418,15 @@ DETECTED → PROCESSING → DELIVERY_PENDING → COMPLETED
 - 쪽지 라벨 기반 자동 실행과 향후 직접 요청·채팅 확장을 위한 경계 설계
 - 본문·첨부 파일명 기반 요약, 기본 TTS 및 발신자 음색 변환 POC
 - 비동기 실행·원본 매핑·캐시·Push·인증 기반 음성 조회
+- 청크 기반 점진 제공의 확장 설계: 첫 재생 가능 청크 Push, Ingress–Orchestrator HTTP/2 스트리밍, 상태 분리·재개·복구(실제 구현은 후속 범위)
 - 음성 프로필과 사용 동의 관리
 
 ## Non-scope
 
 - 사용자 직접 요청 UI·session 전달 및 채팅 adapter의 실제 구현
 - 이미지 콘텐츠 생성 — 향후 확장 대상
-- 첨부 파일 내부 분석, 사용자별 음성 모델 학습, 실시간 음성 스트리밍
+- 첨부 파일 내부 분석, 사용자별 음성 모델 학습, 실시간 양방향 음성 대화
+- 청크 생성·HTTP/2 스트리밍·Client 점진 재생의 실제 구현(이 문서에는 확장 설계만 포함)
 - 생성 음성을 새 쪽지·채팅으로 발송하는 기능과 Client 재생 세부 구현
 
 ## Acceptance Criteria
@@ -333,6 +443,14 @@ DETECTED → PROCESSING → DELIVERY_PENDING → COMPLETED
 - 권한이 없거나 만료·무효인 음성은 제공하지 않는다.
 - Client는 중복 자동 재생을 방지하고 자동 재생이 불가능하면 수동 재생을 지원한다.
 
+### Chunked Delivery Extension Acceptance
+
+- 수신자 유형별 첫 재생 가능 청크 저장·매핑 후 MESSAGE_AUDIO_READY를 발송하며 후속 청크·전체 완료로 중복 Push하지 않는다.
+- RUNNING 중에도 준비된 연속 청크를 제공하고, 완료 결과는 같은 경로로 순서대로 전송 후 정상 종료한다.
+- 최종 생성 상태·부분 제공 상태·청크 상태를 구분하며 성공·실패·취소 종료를 Client까지 전달한다.
+- 청크 중복·순서 역전·callback 유실·다중 인스턴스·연결 단절 및 재개에서 누락이나 중복 재생을 방지한다.
+- 느린 수신자의 버퍼 상한과 연결 종료가 공유 생성이나 다른 수신자에게 영향을 주지 않는다.
+
 ## System Integration Verification
 
 초기 검증 대상은 `LABEL_MATCHED + MESSAGE + RECIPIENT_PUSH`다. End-to-End Flow의 실제 서비스 경계를 연결하고 requestId·triggerId·executionId·sourceRef·assetId·audioRef·deliveryId를 추적한다. 핵심 호출은 Mock·Stub으로 대체하지 않는다.
@@ -344,7 +462,9 @@ DETECTED → PROCESSING → DELIVERY_PENDING → COMPLETED
 - Base TTS·OpenVoice 조합, 이용 조건, 참조 음성 품질 및 생성 성능
 - 적격 라벨 설정 snapshot과 다중 라벨의 Voice Type 충돌 규칙
 - 원본·생성 사양 식별, 매핑 저장소, 캐시·파일 보존 및 동의 철회 시 폐기 정책
-- 실제 파일 전송 방식과 Client용 응답 형식
+- HTTP/2 스트림의 media type·청크 framing·오디오 초기화/재생 형식, 청크 크기와 생성 지연
+- 청크 callback/status 계약 버전·endpoint, 다중 인스턴스 조회 부하, 연결별 버퍼·타임아웃 상한
+- 첫 청크부터 안정적으로 사용할 논리 audioRef 할당 및 실패·재시도 시 식별자·청크 격리
 - Push adapter와 기존 Result Router의 연계, 향후 직접 요청·채팅 계약
 
 ## Related Documents
