@@ -201,6 +201,7 @@ input
   request_id
   type: MESSAGE
   message
+    message_ref                    # 원본 메시지 식별자, 필수
     subject                        # 선택
     body
     body_format: HTML | TEXT
@@ -210,6 +211,8 @@ input
     language: ko
     format: wav
 ```
+
+`input.message.message_ref`는 원본 메시지 식별자(`sourceRef.ref`)이며 필수다. `input.message_ref`는 사용하지 않는다. Omni는 이 값을 callback/status의 `result.messageRef`로 동일하게 반환한다.
 
 발신자 정보·첨부 파일명 등의 Context와 profile_ref·profile_version은 이번 요청에 포함하지 않는다.
 초기 포맷은 wav이며 실제 Omni 출력·파일 제공 계층과의 호환성은 통합 시 검증한다.
@@ -331,6 +334,64 @@ callback은 즉시 전송하고 필요 시 제한적으로 재시도하되 Omni�
 Orchestrator는 결과를 복구에 필요한 기간 동안 보존하고 status로 누락을 복구한다.
 Ingress 통지·첫 청크 Push·다운로드는 아래 후속 구현 범위다.
 
+### Client Ingress Ready Notification Contract
+
+음성 준비 통지의 lifecycle과 공개 event metadata는 AI Orchestrator가 소유한다.
+Omni callback의 `eventId`, `eventType`, `status`는 생성 실행에 대한 정보이며 Client event metadata로 그대로 전달하지 않는다.
+공개 event의 의미와 재전송 원칙은 [Client AI Feature Event Contract](../../components/messenger-client-ingress/client-ai-events.md)를 따른다.
+아래는 Orchestrator → Ingress의 서버 간 계약이며, Client 공통 envelope로의 변환과 Push 전달은 Ingress 책임이다.
+이 절은 계약 정의이며 각 서비스의 구현·배포 완료를 의미하지 않는다.
+
+```http
+POST /ai/deliveries/message-audio-summary/ready-notifications
+Content-Type: application/json
+Accept: application/json
+X-Tenant-Id: TENANT001
+```
+
+```json
+{
+  "type": "MESSAGE_AUDIO_READY",
+  "data": {
+    "schema_version": 1,
+    "tenant_id": "TENANT001",
+    "user_id": "USER001",
+    "delivery_id": "4c446fe3-79ec-47bf-996b-418cca3bd445",
+    "lifecycle_id": "REQUEST001",
+    "event_id": "a7f71f8e-6754-48b7-bcf9-c699ed6c9793",
+    "revision": 1,
+    "state": "AUDIO_READY",
+    "occurred_at": "2026-12-11T05:44:12.061Z",
+    "message_ref": "MSG001",
+    "audio_ref": "AUDIO001",
+    "sendID": "SENDER001",
+    "sendName": "발신자",
+    "expires_at": "2026-12-12T05:44:12.061Z"
+  }
+}
+```
+
+- `lifecycle_id`는 Ingress가 최초 요청에 부여하고 Orchestrator가 접수한 `request_id`다. 재시도·새 generation·공유 음성 재사용으로 바꾸지 않으며 execution ID나 message ref로 대체하지 않는다. 다른 request ID는 독립 lifecycle이다. JSON 키는 `lifecycle_id`이며 `lifecycleId`를 사용하지 않는다.
+- `state=AUDIO_READY`는 해당 수신자의 음성 유형에 대해 UI 텍스트와 0번부터 연속된 유효 청크가 확보되어 재생을 시작할 수 있다는 공개 상태다. 전체 생성 성공·Ingress 접수·단말 수신·재생 완료를 뜻하지 않는다. 내부 RUNNING 또는 COMPLETED에서도 AUDIO_READY가 될 수 있다. Orchestrator DB의 내부 event 상태 READY는 전송 adapter에서 AUDIO_READY로 매핑한다. 이 endpoint의 공개 state는 AUDIO_READY만 정의하며 실패·취소 상태는 별도 계약 없이는 전송하지 않는다.
+- `event_id`는 Orchestrator가 새 준비 event를 만들 때 발급·영속화하는 globally unique ID다. Omni callback ID와 구분하며 status 조회에 의한 복구와 캐시 재사용에서도 발급할 수 있어야 한다. 같은 lifecycle·음성 유형·generation의 준비 event를 여러 적격 수신자에게 전달할 때는 같은 event metadata를 사용하고 수신자별 `delivery_id`는 별도로 둔다.
+- `revision`은 Client에 노출되는 단계의 순서다. UI 텍스트와 첫 재생 가능 음성이 모두 준비되어 처음 전달하는 `AUDIO_READY` 알림은 revision 1이다. D/S 준비 순서·generation·재생성·수신자별 fan-out·HTTP 재시도·후속 청크·전체 생성 완료로 증가시키지 않는다. 명시적 음성 요청에 대한 파일 제공 결과는 revision 2로 정의하며 재요청·재전송에도 2를 유지한다. 현재 Orchestrator에는 파일 제공 API와 revision 2 결과 처리가 구현되지 않았다. revision 전용 카운터 테이블은 사용하지 않는다.
+- `occurred_at`은 준비 event를 최초 생성·영속화한 UTC RFC 3339 시각이다. Omni 생성 시각이나 HTTP 재시도 시각으로 대체하지 않는다. `expires_at`도 실제 청크 유효기간의 UTC RFC 3339 시각을 전송한다.
+- 동일 전달의 retry·재시작 복구는 `delivery_id`, `lifecycle_id`, `event_id`, `revision`, `state`, `occurred_at`, 결과 참조와 만료 시각을 유지한다. 신규 event metadata와 수신자별 전달 대기는 같은 트랜잭션에서 저장하여 네트워크 재시도가 새 event를 만들지 않게 한다.
+- 같은 준비 event 이후의 후속 청크·전체 생성 완료·Ingress 접수는 새 공개 event나 revision을 만들지 않는다. 캐시 재사용이라도 최초 request ID가 다르면 별도의 lifecycle event와 전달을 만든다.
+- `sendID`, `sendName`은 접수 시 확보한 발신자 metadata이며 값이 없으면 생략한다. 기존 필드명을 유지하고 Client 공통 envelope 변환은 Ingress에서 수행한다.
+
+Ingress 접수 성공은 HTTP 202와 아래 receipt로 확인한다. 이는 Push 발송·단말 수신 성공을 의미하지 않는다.
+
+```json
+{
+  "delivery_id": "4c446fe3-79ec-47bf-996b-418cca3bd445",
+  "status": "ACCEPTED"
+}
+```
+
+Ingress는 필수 metadata 누락·잘못된 타입·지원하지 않는 state를 HTTP 400의 RFC 9457 `application/problem+json`으로 거절한다.
+HTTP status와 Problem Details의 status를 일치시키고 내부 정보·인증 값은 노출하지 않는다.
+
 ### Push Payload — Omni 구현 완료 이후
 
 아래는 후속 전달 계약이다. 이번 구현에는 Ingress 결과 통지·수신자별 전달 상태·Push 발송 연동을 포함하지 않는다.
@@ -341,12 +402,19 @@ Ingress 통지·첫 청크 Push·다운로드는 아래 후속 구현 범위다.
   "data": {
     "schema_version": 1,
     "delivery_id": "DELIVERY001",
+    "lifecycle_id": "REQUEST001",
+    "event_id": "a7f71f8e-6754-48b7-bcf9-c699ed6c9793",
+    "revision": 1,
+    "state": "AUDIO_READY",
+    "occurred_at": "2026-12-11T05:44:12.061Z",
     "message_ref": "MSG001",
     "audio_ref": "AUDIO001",
-    "expires_at": "2026-12-02T09:00:00Z"
+    "expires_at": "2026-12-12T05:44:12.061Z"
   }
 }
 ```
+
+Push에서도 위 준비 event의 lifecycle_id·event_id·revision·state·occurred_at을 유지한다. 아래 예시는 기존 MESSAGE_AUDIO_READY payload이며 Client 공통 envelope 변환은 Ingress에서 수행한다.
 
 Push에는 원문·요약·음성 파일을 포함하지 않는다. 수신자별 voiceType에 대응하는 audioRef를 전달하며, 같은 유형의 수신자는 같은 audioRef를 공유한다. 수신자별 stable deliveryId로 재전송과 중복 처리를 연결한다.
 

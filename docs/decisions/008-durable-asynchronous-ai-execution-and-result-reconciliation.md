@@ -96,6 +96,21 @@ backoff 후 재전송한다. 재전송 과정에서 callback은 중복 도착할
 at-least-once이고 AI Orchestrator는 callback을 멱등 처리한다. 영구 실패와 retry budget
 소진 event는 운영 확인이 가능한 terminal delivery 상태로 이동한다.
 
+### Message Audio Summary v2 exception
+
+Message Audio Summary v2는 위 callback outbox 규칙의 예외다. Omni AI Server는
+SpeechParts, 생성된 청크와 terminal result를 먼저 영속화한 뒤 callback을 즉시
+전송하고 제한적으로 재시도한다. 별도 callback outbox, 전송 상태 영속화 또는
+재전송 스케줄러는 사용하지 않는다.
+
+결과 저장 후 callback 전송 전 프로세스가 종료되는 경우를 포함한 전송 누락은
+AI Orchestrator의 누적 execution status 조회로 복구한다. Status는 영속화된 전체
+uiParts, 준비된 청크 및 유형별 종료 상태를 반환하며 ttsText는 노출하지 않는다.
+Callback 실패는 생성 실패나 LLM/TTS 재실행의 근거가 아니다. 결과는 Orchestrator가
+누락을 복구할 수 있는 기간 동안 조회 가능해야 한다.
+
+이 예외는 Message Audio Summary v2에만 적용하며 다른 Task의 outbox 보장은 유지한다.
+
 ### Callback acknowledgement
 
 AI Orchestrator는 callback의 tenant, feature request와 `executionId` correlation을 검증하고
